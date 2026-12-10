@@ -286,6 +286,11 @@ if err := lemonsqueezy.VerifyWebhookSignature(secret, r.Header.Get("X-Signature"
 }
 ```
 
+### Security Notes
+
+- **Multi-replica webhook deduplication:** `MemoryDedupStore` is process-local only. Multi-replica or serverless deployments must pass a shared `DedupStore` (backed by Redis or PostgreSQL) via `Config.DedupStore` so retries hitting another replica are deduplicated atomically.
+- **Buyer-controlled `meta.custom_data`:** LemonSqueezy checkout URLs allow query parameters (`?checkout[custom][...]`) to populate `meta.custom_data`. Never trust unverified `meta.custom_data` fields alone for account linking or entitlement grants — create server-side checkouts, HMAC-sign custom values, or cross-check against authoritative order/customer records.
+
 ## API Overview
 
 | Area | Key Types & Functions |

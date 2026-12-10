@@ -132,17 +132,25 @@ var (
 	ErrWebhookMissingSignature = WebhookError{Code: http.StatusUnauthorized, Message: "Missing X-Signature header."}
 	ErrWebhookInvalidSignature = WebhookError{Code: http.StatusUnauthorized, Message: "LemonSqueezy webhook signature verification failed."}
 	ErrWebhookInvalidPayload   = WebhookError{Code: http.StatusBadRequest, Message: "LemonSqueezy webhook body is not valid JSON."}
+	ErrWebhookPayloadTooLarge  = WebhookError{Code: http.StatusRequestEntityTooLarge, Message: "LemonSqueezy webhook body exceeds maximum allowed size."}
 	ErrWebhookMethodNotAllowed = WebhookError{Code: http.StatusMethodNotAllowed, Message: "Method not allowed; expected POST."}
 	ErrWebhookInProgress       = WebhookError{Code: http.StatusServiceUnavailable, Message: "LemonSqueezy webhook delivery is currently in progress."}
 )
 
 // DedupStore atomically claims webhook event IDs to suppress duplicate deliveries.
+//
+// Multi-replica note: MemoryDedupStore is process-local only. Production
+// deployments running multiple replicas or serverless instances MUST configure a
+// shared DedupStore (backed by Redis, PostgreSQL, etc.) via Config.DedupStore so
+// retries hitting a different replica are still deduplicated.
 type DedupStore interface {
 	Claim(ctx context.Context, key string, ttl time.Duration) (bool, error)
 	Release(ctx context.Context, key string) error
 }
 
-// MemoryDedupStore is a thread-safe in-memory DedupStore with TTL eviction.
+// MemoryDedupStore is a thread-safe, process-local in-memory DedupStore with TTL
+// eviction. Suitable for single-instance servers and tests; multi-replica
+// deployments should supply a shared DedupStore via Config.DedupStore.
 type MemoryDedupStore struct {
 	mu        sync.Mutex
 	entries   map[string]time.Time
@@ -199,7 +207,9 @@ type Config struct {
 
 	// OnWebhook is an optional callback invoked by the auto-mounted webhook route.
 	OnWebhook WebhookCallback
-	// DedupStore optionally overrides the default in-memory webhook dedup store.
+	// DedupStore optionally overrides the default process-local MemoryDedupStore.
+	// Multi-replica deployments must supply a shared store (e.g. Redis or Postgres)
+	// so webhook retries routed to different replicas are deduplicated atomically.
 	DedupStore DedupStore
 }
 

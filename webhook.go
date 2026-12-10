@@ -19,6 +19,12 @@ import (
 const maxWebhookBodyBytes = 4 << 20
 
 // WebhookMeta holds the `meta` envelope of a LemonSqueezy webhook delivery.
+//
+// Security note: CustomData (`meta.custom_data`) can be influenced by buyers via
+// LemonSqueezy checkout URL query parameters (e.g. `?checkout[custom][user_id]=...`)
+// unless your app creates server-signed checkouts or independently verifies
+// entitlement fields against server-side records (order/customer/product IDs).
+// Do not grant privileged access solely on unverified `meta.custom_data` values.
 type WebhookMeta struct {
 	TestMode   bool           `json:"test_mode"`
 	EventName  string         `json:"event_name"`
@@ -58,7 +64,9 @@ func (e *WebhookEvent) EventName() string {
 }
 
 // EventID returns meta.webhook_id if present, otherwise a deterministic key
-// built from event_name, data.id, and updated_at/created_at.
+// built from event_name, data.id, and updated_at/created_at. When timestamps
+// are absent, a SHA-256 digest of the raw payload (or data.attributes) is
+// included so distinct deliveries without timestamps do not collide.
 func (e *WebhookEvent) EventID() string {
 	if e == nil {
 		return ""
@@ -77,10 +85,22 @@ func (e *WebhookEvent) EventID() string {
 			ts = strings.TrimSpace(tsFields.CreatedAt)
 		}
 	}
+	if ts == "" {
+		src := e.RawBody
+		if len(src) == 0 {
+			src = e.Data.Attributes
+		}
+		sum := sha256.Sum256(src)
+		ts = "sha256:" + hex.EncodeToString(sum[:])
+	}
 	return fmt.Sprintf("%s:%s:%s", e.EventName(), e.Data.ID.String(), ts)
 }
 
 // CustomDataString returns a trimmed string value from meta.custom_data, or "".
+//
+// Security note: `meta.custom_data` values can be buyer-controlled through
+// checkout URL query strings. Validate or HMAC-sign sensitive identifiers before
+// trusting them for account linking or entitlement grants.
 func (e *WebhookEvent) CustomDataString(key string) string {
 	if e == nil || e.Meta.CustomData == nil {
 		return ""
@@ -287,9 +307,15 @@ func ProcessWebhookRequest(
 		return 0, nil, ErrWebhookMissingSignature
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookBodyBytes))
+	if r.Body == nil {
+		return 0, nil, ErrWebhookInvalidPayload
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookBodyBytes+1))
 	if err != nil {
 		return 0, nil, ErrWebhookInvalidPayload
+	}
+	if len(body) > maxWebhookBodyBytes {
+		return 0, nil, ErrWebhookPayloadTooLarge
 	}
 
 	if err := VerifyWebhookSignature(secret, sigHeader, body); err != nil {

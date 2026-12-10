@@ -761,3 +761,56 @@ func TestConfigValidationFlexIDAndClientGuards(t *testing.T) {
 		t.Fatalf("expected IsUnprocessable, got %v", err)
 	}
 }
+
+func TestOversizedWebhookBodyReturns413AndFallbackEventIDUsesSHA256(t *testing.T) {
+	t.Parallel()
+
+	secret := "ls_whsec_oversized_test"
+	cfg := lemonsqueezy.Config{
+		Enabled:       true,
+		WebhookSecret: secret,
+	}
+
+	// 1. Oversized body (> 4 MiB) must return 413 ErrWebhookPayloadTooLarge, NOT 401 InvalidSignature!
+	hugeBody := bytes.Repeat([]byte("a"), (4<<20)+16)
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/lemonsqueezy", bytes.NewReader(hugeBody))
+	req.Header.Set("X-Signature", strings.Repeat("ab", 32))
+	rec := httptest.NewRecorder()
+	lemonsqueezy.NewWebhookHTTPHandler(cfg, nil, nil).ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized webhook body status = %d, want 413 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	req2 := httptest.NewRequest(http.MethodPost, "/webhooks/lemonsqueezy", bytes.NewReader(hugeBody))
+	req2.Header.Set("X-Signature", strings.Repeat("ab", 32))
+	if _, _, err := lemonsqueezy.ProcessWebhookRequest(context.Background(), cfg, nil, req2, nil); !errors.Is(err, lemonsqueezy.ErrWebhookPayloadTooLarge) {
+		t.Fatalf("ProcessWebhookRequest oversized err = %v, want ErrWebhookPayloadTooLarge", err)
+	}
+
+	// 2. Fallback EventID includes payload SHA-256 when meta.webhook_id and timestamps are absent,
+	//    preventing distinct events for the same resource from colliding.
+	bodyA := []byte(`{"meta":{"event_name":"order_updated"},"data":{"type":"orders","id":"77","attributes":{"status":"pending"}}}`)
+	bodyB := []byte(`{"meta":{"event_name":"order_updated"},"data":{"type":"orders","id":"77","attributes":{"status":"paid"}}}`)
+
+	evA, err := lemonsqueezy.ParseWebhookEvent(bodyA)
+	if err != nil {
+		t.Fatalf("ParseWebhookEvent A: %v", err)
+	}
+	evB, err := lemonsqueezy.ParseWebhookEvent(bodyB)
+	if err != nil {
+		t.Fatalf("ParseWebhookEvent B: %v", err)
+	}
+	idA := evA.EventID()
+	idB := evB.EventID()
+	if !strings.Contains(idA, ":sha256:") || !strings.Contains(idB, ":sha256:") {
+		t.Fatalf("expected sha256 fallback in EventID: idA=%q idB=%q", idA, idB)
+	}
+	if idA == idB {
+		t.Fatalf("distinct timestamp-less payloads collided on EventID %q", idA)
+	}
+	// Same payload remains deterministic so true retries still deduplicate.
+	evA2, _ := lemonsqueezy.ParseWebhookEvent(bodyA)
+	if evA2.EventID() != idA {
+		t.Fatalf("EventID not deterministic: %q != %q", evA2.EventID(), idA)
+	}
+}
