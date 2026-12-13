@@ -670,6 +670,12 @@ func TestLaravelPackageRegistrationWebhooksAndConcurrency(t *testing.T) {
 	raceBody := []byte(`{"meta":{"event_name":"order_created","webhook_id":"wh_race"},"data":{"type":"orders","id":"101","attributes":{"total":1500}}}`)
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	t.Cleanup(unblock)
+
 	errA := make(chan error, 1)
 	go func() {
 		_, _, err := lemonsqueezy.ProcessWebhookRequest(context.Background(), cfg, dedup, makeReq(raceBody), func(context.Context, *lemonsqueezy.WebhookEvent) error {
@@ -679,7 +685,13 @@ func TestLaravelPackageRegistrationWebhooksAndConcurrency(t *testing.T) {
 		})
 		errA <- err
 	}()
-	<-entered
+	select {
+	case <-entered:
+	case err := <-errA:
+		t.Fatalf("worker exited before callback: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for callback to enter")
+	}
 
 	var wg sync.WaitGroup
 	var inProgressCount atomic.Int32
@@ -698,9 +710,14 @@ func TestLaravelPackageRegistrationWebhooksAndConcurrency(t *testing.T) {
 		t.Fatalf("expected 6 ErrWebhookInProgress responses, got %d", inProgressCount.Load())
 	}
 
-	close(release)
-	if err := <-errA; err != nil {
-		t.Fatalf("first delivery failed: %v", err)
+	unblock()
+	select {
+	case err := <-errA:
+		if err != nil {
+			t.Fatalf("first delivery failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first delivery to finish")
 	}
 }
 
@@ -812,5 +829,584 @@ func TestOversizedWebhookBodyReturns413AndFallbackEventIDUsesSHA256(t *testing.T
 	evA2, _ := lemonsqueezy.ParseWebhookEvent(bodyA)
 	if evA2.EventID() != idA {
 		t.Fatalf("EventID not deterministic: %q != %q", evA2.EventID(), idA)
+	}
+}
+
+type failingAbortLeaseStore struct {
+	mu       sync.Mutex
+	now      time.Time
+	expires  map[string]time.Time
+	done     map[string]bool
+	abortErr error
+}
+
+func (s *failingAbortLeaseStore) Claim(context.Context, string, time.Duration) (bool, error) {
+	return true, nil
+}
+func (s *failingAbortLeaseStore) Release(context.Context, string) error { return s.abortErr }
+
+func (s *failingAbortLeaseStore) Begin(_ context.Context, key string, lease time.Duration) (lemonsqueezy.DedupClaim, lemonsqueezy.DedupStatus, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done[key] {
+		return lemonsqueezy.DedupClaim{}, lemonsqueezy.DedupDuplicate, nil
+	}
+	if exp, ok := s.expires[key]; ok && s.now.Before(exp) {
+		return lemonsqueezy.DedupClaim{}, lemonsqueezy.DedupInProgress, nil
+	}
+	s.expires[key] = s.now.Add(lease)
+	return lemonsqueezy.DedupClaim{Key: key, Token: "tok"}, lemonsqueezy.DedupAcquired, nil
+}
+
+func (s *failingAbortLeaseStore) Complete(_ context.Context, claim lemonsqueezy.DedupClaim, _ time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.done[claim.Key] = true
+	return nil
+}
+
+func (s *failingAbortLeaseStore) Abort(_ context.Context, _ lemonsqueezy.DedupClaim) error {
+	return s.abortErr
+}
+
+func TestWebhookCallbackFailureAndReleaseFailure(t *testing.T) {
+	t.Parallel()
+
+	errCallback := errors.New("db write failed")
+	errAbort := errors.New("redis unavailable")
+	store := &failingAbortLeaseStore{
+		now:      time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC),
+		expires:  make(map[string]time.Time),
+		done:     make(map[string]bool),
+		abortErr: errAbort,
+	}
+
+	secret := "ls_whsec_abort_fail"
+	body := []byte(`{"meta":{"event_name":"order_created","webhook_id":"wh_abort_1"},"data":{"type":"orders","id":"11","attributes":{"total":500}}}`)
+	sig, _ := lemonsqueezy.SignWebhook(secret, body)
+	makeReq := func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/lemonsqueezy", bytes.NewReader(body))
+		req.Header.Set("X-Signature", sig)
+		return req
+	}
+	cfg := lemonsqueezy.Config{Enabled: true, WebhookSecret: secret, DedupStore: store}
+
+	_, _, err := lemonsqueezy.ProcessWebhookRequest(context.Background(), cfg, nil, makeReq(), func(context.Context, *lemonsqueezy.WebhookEvent) error {
+		return errCallback
+	})
+	if !errors.Is(err, errCallback) || !errors.Is(err, errAbort) {
+		t.Fatalf("expected joined callback and abort errors, got %v", err)
+	}
+
+	// Advance clock past lease expiry: retry must become processable and succeed.
+	store.mu.Lock()
+	store.now = store.now.Add(6 * time.Minute)
+	store.mu.Unlock()
+	ran := false
+	code, _, err := lemonsqueezy.ProcessWebhookRequest(context.Background(), cfg, nil, makeReq(), func(context.Context, *lemonsqueezy.WebhookEvent) error {
+		ran = true
+		return nil
+	})
+	if err != nil || code != http.StatusOK || !ran {
+		t.Fatalf("retry after lease expiry = (%d, %v, ran=%v), want 200 & ran=true", code, err, ran)
+	}
+}
+
+func TestStandaloneHandlersHonorConfiguredDedupStore(t *testing.T) {
+	t.Parallel()
+
+	secret := "ls_whsec_shared_store"
+	shared := lemonsqueezy.NewMemoryDedupStore()
+	cfg := lemonsqueezy.Config{
+		Enabled:       true,
+		WebhookSecret: secret,
+		DedupStore:    shared,
+	}
+
+	var calls atomic.Int32
+	cb := func(context.Context, *lemonsqueezy.WebhookEvent) error {
+		calls.Add(1)
+		return nil
+	}
+
+	// Two independent net/http handlers with explicit dedup == nil share cfg.DedupStore.
+	h1 := lemonsqueezy.NewWebhookHTTPHandler(cfg, nil, cb)
+	h2 := lemonsqueezy.NewWebhookHTTPHandler(cfg, nil, cb)
+	body := []byte(`{"meta":{"event_name":"order_created","webhook_id":"wh_shared_1"},"data":{"type":"orders","id":"201","attributes":{"total":1000}}}`)
+	sig, _ := lemonsqueezy.SignWebhook(secret, body)
+	newReq := func() *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "/webhooks/lemonsqueezy", bytes.NewReader(body))
+		r.Header.Set("X-Signature", sig)
+		return r
+	}
+
+	rec1 := httptest.NewRecorder()
+	h1.ServeHTTP(rec1, newReq())
+	rec2 := httptest.NewRecorder()
+	h2.ServeHTTP(rec2, newReq())
+	if rec1.Code != http.StatusOK || rec2.Code != http.StatusOK || calls.Load() != 1 {
+		t.Fatalf("HTTP handlers: codes=(%d,%d) calls=%d, want (200,200) calls=1", rec1.Code, rec2.Code, calls.Load())
+	}
+
+	// Direct ProcessWebhookRequest with nil store also honors cfg.DedupStore.
+	code3, payload3, err3 := lemonsqueezy.ProcessWebhookRequest(context.Background(), cfg, nil, newReq(), cb)
+	if err3 != nil || code3 != http.StatusOK || payload3["duplicate"] != true || calls.Load() != 1 {
+		t.Fatalf("ProcessWebhookRequest: code=%d payload=%+v err=%v calls=%d", code3, payload3, err3, calls.Load())
+	}
+
+	// Two Laravel web.Handlers with explicit dedup == nil also share cfg.DedupStore.
+	body2 := []byte(`{"meta":{"event_name":"order_created","webhook_id":"wh_shared_2"},"data":{"type":"orders","id":"202","attributes":{"total":2000}}}`)
+	sig2, _ := lemonsqueezy.SignWebhook(secret, body2)
+	env := config.NewEnv(map[string]string{
+		"APP_ENV":        "testing",
+		"APP_KEY":        "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"SESSION_DRIVER": "memory",
+		"CACHE_STORE":    "memory",
+	})
+	app, err := laravel.New(laravel.Options{
+		Env:    env,
+		Config: config.FromEnv(env),
+		Routes: laravel.Routes{
+			Bare: func(r *routing.Router, _ *config.Config) {
+				r.Post("/hook-a", lemonsqueezy.NewWebhookHandler(cfg, nil, cb))
+				r.Post("/hook-b", lemonsqueezy.NewWebhookHandler(cfg, nil, cb))
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	defer app.Close()
+
+	for _, path := range []string{"http://localhost/hook-a", "http://localhost/hook-b"} {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body2))
+		req.Header.Set("X-Signature", sig2)
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d", path, rec.Code)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected total 2 executions across both event IDs, got %d", calls.Load())
+	}
+}
+
+func TestGetProductVariantsCollectsAllPagesAndResolvesParentAndReportsErrors(t *testing.T) {
+	t.Parallel()
+
+	var seenPages []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", lemonsqueezy.JSONAPIMediaType)
+		if r.URL.Query().Get("include") != "variants" || r.URL.Query().Get("filter[store_id]") != "10" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		page := r.URL.Query().Get("page[number]")
+		seenPages = append(seenPages, page)
+		if page == "2" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"meta": map[string]any{"page": map[string]any{"currentPage": 2, "lastPage": 2}},
+				"data": []map[string]any{
+					// Product without explicit relationships linkage; variant references product_id=30.
+					{"type": "products", "id": "30", "attributes": map[string]any{"name": "Alpha App"}},
+				},
+				"included": []map[string]any{
+					{"type": "variants", "id": "301", "attributes": map[string]any{"product_id": 30, "name": "Starter", "price": 900}},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"meta": map[string]any{"page": map[string]any{"currentPage": 1, "lastPage": 2}},
+			"data": []map[string]any{
+				{
+					"type":       "products",
+					"id":         "20",
+					"attributes": map[string]any{"name": "Zeta App"},
+					"relationships": map[string]any{
+						"variants": map[string]any{"data": []map[string]any{{"type": "variants", "id": "201"}}},
+					},
+				},
+			},
+			"included": []map[string]any{
+				{"type": "variants", "id": "201", "attributes": map[string]any{"product_id": 20, "name": "Pro", "price": 4900}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	client := lemonsqueezy.NewClient(lemonsqueezy.Config{
+		Enabled:            true,
+		APIKey:             "key",
+		APIBaseURLOverride: srv.URL,
+		HTTPClient:         srv.Client(),
+	})
+
+	variants, err := client.GetProductVariants(context.Background(), "10")
+	if err != nil {
+		t.Fatalf("GetProductVariants: %v", err)
+	}
+	if len(variants) != 2 {
+		t.Fatalf("len(variants) = %d, want 2 (%+v)", len(variants), variants)
+	}
+	// Globally sorted: Alpha App (from page 2, resolved via product_id) before Zeta App (from page 1).
+	if variants[0].ProductName != "Alpha App" || variants[0].ID != "301" || variants[1].ProductName != "Zeta App" || variants[1].ID != "201" {
+		t.Fatalf("unexpected variants: %+v", variants)
+	}
+	if len(seenPages) != 2 {
+		t.Fatalf("expected 2 pages fetched, got %v", seenPages)
+	}
+
+	// Malformed included variant must return contextual error identifying the variant ID.
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", lemonsqueezy.JSONAPIMediaType)
+		_, _ = w.Write([]byte(`{
+			"meta":{"page":{"currentPage":1,"lastPage":1}},
+			"data":[{"type":"products","id":"20","attributes":{"name":"Supermac"}}],
+			"included":[
+				{"type":"variants","id":"201","attributes":{"product_id":20,"name":"Good","price":1000}},
+				{"type":"variants","id":"bad_999","attributes":{"product_id":20,"name":"Broken","price":"not-an-int"}}
+			]
+		}`))
+	}))
+	defer badSrv.Close()
+
+	badClient := lemonsqueezy.NewClient(lemonsqueezy.Config{
+		Enabled:            true,
+		APIKey:             "key",
+		APIBaseURLOverride: badSrv.URL,
+		HTTPClient:         badSrv.Client(),
+	})
+	if _, err := badClient.GetProductVariants(context.Background()); err == nil || !strings.Contains(err.Error(), "bad_999") {
+		t.Fatalf("expected contextual error mentioning bad_999, got %v", err)
+	}
+}
+
+func TestJSONAPIRejectsMissingResponseData(t *testing.T) {
+	t.Parallel()
+
+	var respBody string
+	var respCode int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", lemonsqueezy.JSONAPIMediaType)
+		w.WriteHeader(respCode)
+		_, _ = w.Write([]byte(respBody))
+	}))
+	defer srv.Close()
+
+	client := lemonsqueezy.NewClient(lemonsqueezy.Config{
+		Enabled:            true,
+		APIKey:             "key",
+		StoreID:            "10",
+		APIBaseURLOverride: srv.URL,
+		HTTPClient:         srv.Client(),
+	})
+
+	for _, body := range []string{"", "   \n\t ", "null", "{}", `{"data":null}`} {
+		respCode = http.StatusOK
+		respBody = body
+		if _, err := client.GetStore(context.Background(), "10"); err == nil {
+			t.Errorf("GetStore(%q) expected error, got nil", body)
+		}
+		if _, err := client.ListStores(context.Background(), lemonsqueezy.ListOptions{}); err == nil {
+			t.Errorf("ListStores(%q) expected error, got nil", body)
+		}
+		respCode = http.StatusCreated
+		if _, err := client.CreateCheckout(context.Background(), lemonsqueezy.CreateCheckoutRequest{VariantID: "1"}); err == nil {
+			t.Errorf("CreateCheckout(%q) expected error, got nil", body)
+		}
+	}
+
+	// Empty array collection remains valid.
+	respCode = http.StatusOK
+	respBody = `{"data":[]}`
+	res, err := client.ListStores(context.Background(), lemonsqueezy.ListOptions{})
+	if err != nil || len(res.Data) != 0 {
+		t.Fatalf("ListStores({data:[]}) = (%+v, %v), want empty success", res, err)
+	}
+}
+
+func TestLicenseAPIRejectsUnexpectedErrorEnvelopes(t *testing.T) {
+	t.Parallel()
+
+	var status int
+	var body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	client := lemonsqueezy.NewClient(lemonsqueezy.Config{
+		APIBaseURLOverride: srv.URL,
+		HTTPClient:         srv.Client(),
+	})
+
+	// 1. 401 with unrelated JSON returns APIError (not a negative ValidateLicenseResponse).
+	status = http.StatusUnauthorized
+	body = `{"message":"Unauthenticated."}`
+	if _, err := client.ValidateLicense(context.Background(), lemonsqueezy.ValidateLicenseRequest{LicenseKey: "K"}); !lemonsqueezy.IsUnauthorized(err) {
+		t.Fatalf("401 err = %v, want IsUnauthorized", err)
+	}
+
+	// 2. 400 with unrelated JSON returns APIError.
+	status = http.StatusBadRequest
+	body = `{"message":"Malformed proxy request"}`
+	var apiErr *lemonsqueezy.APIError
+	if _, err := client.ActivateLicense(context.Background(), lemonsqueezy.ActivateLicenseRequest{LicenseKey: "K", InstanceName: "Mac"}); !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadRequest {
+		t.Fatalf("400 unrelated err = %v, want APIError 400", err)
+	}
+
+	// 3. 200 with empty object {} returns decode error.
+	status = http.StatusOK
+	body = `{}`
+	if _, err := client.DeactivateLicense(context.Background(), lemonsqueezy.DeactivateLicenseRequest{LicenseKey: "K", InstanceID: "I"}); err == nil {
+		t.Fatal("expected decode error for 200 {}")
+	}
+
+	// 4. Documented 404 structured license error still returns typed negative result.
+	status = http.StatusNotFound
+	body = `{"valid":false,"error":"license_key not found."}`
+	val, err := client.ValidateLicense(context.Background(), lemonsqueezy.ValidateLicenseRequest{LicenseKey: "K"})
+	if err != nil || val.Valid || !val.IsNotFound() {
+		t.Fatalf("404 structured = (%+v, %v), want IsNotFound result", val, err)
+	}
+}
+
+func TestUpdateSubscriptionPauseSerialization(t *testing.T) {
+	t.Parallel()
+
+	var captured []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		captured = append(captured, string(raw))
+		w.Header().Set("Content-Type", lemonsqueezy.JSONAPIMediaType)
+		_, _ = w.Write([]byte(`{"data":{"type":"subscriptions","id":"701","attributes":{"status":"active"}}}`))
+	}))
+	defer srv.Close()
+
+	client := lemonsqueezy.NewClient(lemonsqueezy.Config{
+		Enabled:            true,
+		APIKey:             "k",
+		APIBaseURLOverride: srv.URL,
+		HTTPClient:         srv.Client(),
+	})
+
+	// 1. Unchanged pause omits "pause".
+	cFalse := false
+	if _, err := client.UpdateSubscription(context.Background(), "701", lemonsqueezy.UpdateSubscriptionRequest{Cancelled: &cFalse}); err != nil {
+		t.Fatalf("unchanged pause: %v", err)
+	}
+	// 2. Pause object sends "pause":{...}.
+	if _, err := client.UpdateSubscription(context.Background(), "701", lemonsqueezy.UpdateSubscriptionRequest{Pause: map[string]any{"mode": "void"}}); err != nil {
+		t.Fatalf("pause object: %v", err)
+	}
+	// 3. ClearPause sends explicit "pause":null.
+	if _, err := client.UpdateSubscription(context.Background(), "701", lemonsqueezy.UpdateSubscriptionRequest{ClearPause: true}); err != nil {
+		t.Fatalf("clear pause: %v", err)
+	}
+
+	if strings.Contains(captured[0], `"pause"`) {
+		t.Fatalf("unchanged request unexpectedly included pause: %s", captured[0])
+	}
+	if !strings.Contains(captured[1], `"pause":{"mode":"void"}`) {
+		t.Fatalf("pause object request missing pause object: %s", captured[1])
+	}
+	if !strings.Contains(captured[2], `"pause":null`) {
+		t.Fatalf("clear pause request missing explicit pause:null: %s", captured[2])
+	}
+}
+
+func TestNextPageNumberWithoutMetadata(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		next string
+		want int
+	}{
+		{"https://api.lemonsqueezy.com/v1/orders?page[number]=2", 2},
+		{"https://api.lemonsqueezy.com/v1/orders?page[number]=3", 3},
+		{"https://api.lemonsqueezy.com/v1/orders?page%5Bnumber%5D=17&page%5Bsize%5D=50", 17},
+		{"https://api.lemonsqueezy.com/v1/orders?cursor=abc", 0},
+		{"https://api.lemonsqueezy.com/v1/orders?page[number]=notanumber", 0},
+		{"", 0},
+	}
+	for _, tc := range cases {
+		res := lemonsqueezy.ListResponse[lemonsqueezy.OrderAttributes]{
+			Links: lemonsqueezy.Links{Next: tc.next},
+		}
+		if got := res.NextPageNumber(); got != tc.want {
+			t.Errorf("NextPageNumber(%q) = %d, want %d", tc.next, got, tc.want)
+		}
+	}
+}
+
+func TestEventIDDistinguishesUpdatesWithOnlyCreatedAtAndRejectsNullAttributes(t *testing.T) {
+	t.Parallel()
+
+	// 1. Two updates sharing identical created_at (and no updated_at) must produce distinct EventIDs.
+	updA := []byte(`{"meta":{"event_name":"subscription_updated"},"data":{"type":"subscriptions","id":"77","attributes":{"created_at":"2026-12-01T00:00:00Z","status":"active"}}}`)
+	updB := []byte(`{"meta":{"event_name":"subscription_updated"},"data":{"type":"subscriptions","id":"77","attributes":{"created_at":"2026-12-01T00:00:00Z","status":"past_due"}}}`)
+	evA, err := lemonsqueezy.ParseWebhookEvent(updA)
+	if err != nil {
+		t.Fatalf("ParseWebhookEvent A: %v", err)
+	}
+	evB, err := lemonsqueezy.ParseWebhookEvent(updB)
+	if err != nil {
+		t.Fatalf("ParseWebhookEvent B: %v", err)
+	}
+	if evA.EventID() == evB.EventID() {
+		t.Fatalf("distinct created_at-only updates collided on EventID %q", evA.EventID())
+	}
+	evA2, _ := lemonsqueezy.ParseWebhookEvent(updA)
+	if evA.EventID() != evA2.EventID() {
+		t.Fatalf("EventID not deterministic: %q != %q", evA.EventID(), evA2.EventID())
+	}
+
+	// 2. Null, omitted, array, string, and numeric attributes must be rejected for every typed event.
+	eventNames := []string{
+		"order_created",
+		"subscription_updated",
+		"subscription_payment_success",
+		"license_key_created",
+	}
+	badAttrs := []string{`null`, `[]`, `"text"`, `123`}
+	for _, evName := range eventNames {
+		for _, attr := range badAttrs {
+			raw := []byte(`{"meta":{"event_name":"` + evName + `"},"data":{"id":"1","attributes":` + attr + `}}`)
+			if _, err := lemonsqueezy.ParseWebhookEvent(raw); !errors.Is(err, lemonsqueezy.ErrWebhookInvalidPayload) {
+				t.Errorf("ParseWebhookEvent(%s, attrs=%s) err = %v, want ErrWebhookInvalidPayload", evName, attr, err)
+			}
+		}
+		omitted := []byte(`{"meta":{"event_name":"` + evName + `"},"data":{"id":"1"}}`)
+		if _, err := lemonsqueezy.ParseWebhookEvent(omitted); !errors.Is(err, lemonsqueezy.ErrWebhookInvalidPayload) {
+			t.Errorf("ParseWebhookEvent(%s, omitted attrs) err = %v, want ErrWebhookInvalidPayload", evName, err)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type failingReader struct{ err error }
+
+func (f failingReader) Read([]byte) (int, error) { return 0, f.err }
+func (f failingReader) Close() error             { return nil }
+
+func TestHTTPResponseSizeBoundariesAndRateLimitPreservedOnBodyReadFailure(t *testing.T) {
+	t.Parallel()
+
+	// 1. Exact size limit succeeds; limit + 1 returns ErrResponseTooLarge for both JSON:API and License API.
+	makeExactJSON := func(prefix, suffix string, total int) []byte {
+		padLen := total - len(prefix) - len(suffix)
+		return append(append([]byte(prefix), bytes.Repeat([]byte(" "), padLen)...), []byte(suffix)...)
+	}
+
+	jsonAPIOK := makeExactJSON(`{"data":{"type":"stores","id":"1","attributes":{"name":"S"}}}`, "", 8<<20)
+	jsonAPIOver := makeExactJSON(`{"data":{"type":"stores","id":"1","attributes":{"name":"S"}}}`, "", (8<<20)+1)
+	licOK := makeExactJSON(`{"valid":true}`, "", 2<<20)
+	licOver := makeExactJSON(`{"valid":true}`, "", (2<<20)+1)
+
+	makeRTClient := func(rt http.RoundTripper) *lemonsqueezy.Client {
+		return lemonsqueezy.NewClient(lemonsqueezy.Config{
+			Enabled:            true,
+			APIKey:             "key",
+			APIBaseURLOverride: "https://example.test",
+			HTTPClient:         &http.Client{Transport: rt},
+		})
+	}
+
+	cJSONOK := makeRTClient(roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(jsonAPIOK)), Header: http.Header{}}, nil
+	}))
+	if st, err := cJSONOK.GetStore(context.Background(), "1"); err != nil || st.ID.String() != "1" {
+		t.Fatalf("exact 8MiB JSON:API failed: (%+v, %v)", st, err)
+	}
+
+	cJSONOver := makeRTClient(roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(jsonAPIOver)), Header: http.Header{}}, nil
+	}))
+	if _, err := cJSONOver.GetStore(context.Background(), "1"); !errors.Is(err, lemonsqueezy.ErrResponseTooLarge) {
+		t.Fatalf("8MiB+1 JSON:API err = %v, want ErrResponseTooLarge", err)
+	}
+
+	cLicOK := makeRTClient(roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(licOK)), Header: http.Header{}}, nil
+	}))
+	if val, err := cLicOK.ValidateLicense(context.Background(), lemonsqueezy.ValidateLicenseRequest{LicenseKey: "K"}); err != nil || !val.Valid {
+		t.Fatalf("exact 2MiB License API failed: (%+v, %v)", val, err)
+	}
+
+	cLicOver := makeRTClient(roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(licOver)), Header: http.Header{}}, nil
+	}))
+	if _, err := cLicOver.ValidateLicense(context.Background(), lemonsqueezy.ValidateLicenseRequest{LicenseKey: "K"}); !errors.Is(err, lemonsqueezy.ErrResponseTooLarge) {
+		t.Fatalf("2MiB+1 License API err = %v, want ErrResponseTooLarge", err)
+	}
+
+	// 2. Rate-limit (429 + Retry-After) preserved when body read fails with io.ErrUnexpectedEOF.
+	c429Fail := makeRTClient(roundTripFunc(func(*http.Request) (*http.Response, error) {
+		h := http.Header{}
+		h.Set("Retry-After", "7")
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     h,
+			Body:       failingReader{err: io.ErrUnexpectedEOF},
+		}, nil
+	}))
+	_, errJSON := c429Fail.GetStore(context.Background(), "1")
+	var apiErr1 *lemonsqueezy.APIError
+	if !lemonsqueezy.IsRateLimited(errJSON) || !errors.As(errJSON, &apiErr1) || apiErr1.RetryAfter != 7*time.Second || !errors.Is(errJSON, io.ErrUnexpectedEOF) {
+		t.Fatalf("JSON:API 429 body read failure = %v (%+v)", errJSON, apiErr1)
+	}
+
+	_, errLic := c429Fail.ValidateLicense(context.Background(), lemonsqueezy.ValidateLicenseRequest{LicenseKey: "K"})
+	var apiErr2 *lemonsqueezy.APIError
+	if !lemonsqueezy.IsRateLimited(errLic) || !errors.As(errLic, &apiErr2) || apiErr2.RetryAfter != 7*time.Second || !errors.Is(errLic, io.ErrUnexpectedEOF) {
+		t.Fatalf("License API 429 body read failure = %v (%+v)", errLic, apiErr2)
+	}
+}
+
+func TestCollectAllPagesRejectsNilPageAndContinuesPastEmptyIntermediatePage(t *testing.T) {
+	t.Parallel()
+
+	// 1. Nil page without error returns error instead of silent truncation.
+	if _, err := lemonsqueezy.CollectAllPages(context.Background(), 5, func(_ context.Context, page int) (*lemonsqueezy.ListResponse[lemonsqueezy.OrderAttributes], error) {
+		if page == 1 {
+			return &lemonsqueezy.ListResponse[lemonsqueezy.OrderAttributes]{
+				Meta: lemonsqueezy.ListMeta{Page: lemonsqueezy.PageMeta{CurrentPage: 1, LastPage: 2}},
+				Data: []lemonsqueezy.Resource[lemonsqueezy.OrderAttributes]{{ID: "1"}},
+			}, nil
+		}
+		return nil, nil
+	}); err == nil {
+		t.Fatal("expected error for nil page response")
+	}
+
+	// 2. Empty intermediate page that advertises a next page continues to subsequent pages.
+	items, err := lemonsqueezy.CollectAllPages(context.Background(), 5, func(_ context.Context, page int) (*lemonsqueezy.ListResponse[lemonsqueezy.OrderAttributes], error) {
+		switch page {
+		case 1:
+			return &lemonsqueezy.ListResponse[lemonsqueezy.OrderAttributes]{
+				Meta: lemonsqueezy.ListMeta{Page: lemonsqueezy.PageMeta{CurrentPage: 1, LastPage: 3}},
+				Data: []lemonsqueezy.Resource[lemonsqueezy.OrderAttributes]{{ID: "1"}},
+			}, nil
+		case 2:
+			return &lemonsqueezy.ListResponse[lemonsqueezy.OrderAttributes]{
+				Meta: lemonsqueezy.ListMeta{Page: lemonsqueezy.PageMeta{CurrentPage: 2, LastPage: 3}},
+				Data: []lemonsqueezy.Resource[lemonsqueezy.OrderAttributes]{},
+			}, nil
+		default:
+			return &lemonsqueezy.ListResponse[lemonsqueezy.OrderAttributes]{
+				Meta: lemonsqueezy.ListMeta{Page: lemonsqueezy.PageMeta{CurrentPage: 3, LastPage: 3}},
+				Data: []lemonsqueezy.Resource[lemonsqueezy.OrderAttributes]{{ID: "3"}},
+			}, nil
+		}
+	})
+	if err != nil || len(items) != 2 || items[0].ID != "1" || items[1].ID != "3" {
+		t.Fatalf("CollectAllPages empty intermediate = (%+v, %v), want IDs [1, 3]", items, err)
 	}
 }

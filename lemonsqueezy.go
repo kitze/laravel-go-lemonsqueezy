@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"strconv"
@@ -91,6 +92,8 @@ var (
 	ErrDisabled          = &APIError{Operation: "lemonsqueezy", Status: http.StatusServiceUnavailable, Message: "LemonSqueezy billing is disabled."}
 	ErrMissingAPIKey     = &APIError{Operation: "lemonsqueezy", Status: http.StatusInternalServerError, Message: "LemonSqueezy API key is not configured."}
 	ErrInvalidIdentifier = &APIError{Operation: "lemonsqueezy", Status: http.StatusUnprocessableEntity, Message: "lemonsqueezy: identifier must be a valid non-empty value"}
+	ErrResponseTooLarge  = errors.New("lemonsqueezy: response body exceeds maximum allowed size")
+	ErrDedupClaimLost    = errors.New("lemonsqueezy: webhook deduplication claim expired or superseded")
 )
 
 // IsNotFound reports whether err is a LemonSqueezy 404 response.
@@ -143,45 +146,161 @@ var (
 // deployments running multiple replicas or serverless instances MUST configure a
 // shared DedupStore (backed by Redis, PostgreSQL, etc.) via Config.DedupStore so
 // retries hitting a different replica are still deduplicated.
+//
+// Shared stores should also implement LeaseDedupStore so processing leases are
+// separated from completion records and bound to ownership tokens.
 type DedupStore interface {
 	Claim(ctx context.Context, key string, ttl time.Duration) (bool, error)
 	Release(ctx context.Context, key string) error
 }
 
-// MemoryDedupStore is a thread-safe, process-local in-memory DedupStore with TTL
-// eviction. Suitable for single-instance servers and tests; multi-replica
-// deployments should supply a shared DedupStore via Config.DedupStore.
+// DedupStatus reports the outcome of LeaseDedupStore.Begin.
+type DedupStatus int
+
+const (
+	// DedupAcquired means this caller owns an active processing lease.
+	DedupAcquired DedupStatus = iota
+	// DedupDuplicate means the event already completed successfully.
+	DedupDuplicate
+	// DedupInProgress means another worker currently holds an active processing lease.
+	DedupInProgress
+)
+
+// DedupClaim represents an ownership-bound webhook processing lease.
+type DedupClaim struct {
+	Key   string
+	Token string
+}
+
+// LeaseDedupStore is an optional extension of DedupStore that separates
+// short-lived in-flight processing leases from durable completion markers and
+// binds completion and abort operations to an ownership token.
+type LeaseDedupStore interface {
+	// Begin atomically checks completion/in-flight state and, if free, acquires
+	// a processing lease for lease duration.
+	Begin(ctx context.Context, key string, lease time.Duration) (DedupClaim, DedupStatus, error)
+	// Complete transitions an active lease owned by claim into a completed
+	// marker retained for ttl. Returns ErrDedupClaimLost if claim no longer owns key.
+	Complete(ctx context.Context, claim DedupClaim, ttl time.Duration) error
+	// Abort releases an active in-flight lease only if still owned by claim.
+	Abort(ctx context.Context, claim DedupClaim) error
+}
+
+type dedupEntry struct {
+	expiresAt time.Time
+	token     string
+	completed bool
+}
+
+// MemoryDedupStore is a thread-safe, process-local in-memory DedupStore and
+// LeaseDedupStore with TTL eviction. Suitable for single-instance servers and
+// tests; multi-replica deployments should supply a shared store via Config.DedupStore.
 type MemoryDedupStore struct {
 	mu        sync.Mutex
-	entries   map[string]time.Time
+	entries   map[string]dedupEntry
+	nextToken uint64
 	lastSweep time.Time
+	now       func() time.Time
 }
 
 // NewMemoryDedupStore creates a thread-safe in-memory webhook deduplication store.
 func NewMemoryDedupStore() *MemoryDedupStore {
-	return &MemoryDedupStore{entries: make(map[string]time.Time)}
+	return &MemoryDedupStore{entries: make(map[string]dedupEntry)}
 }
 
-// Claim atomically claims key for ttl if not already active.
-func (s *MemoryDedupStore) Claim(_ context.Context, key string, ttl time.Duration) (bool, error) {
-	now := time.Now().UTC()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *MemoryDedupStore) currentTime() time.Time {
+	if s.now != nil {
+		return s.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *MemoryDedupStore) sweepLocked(now time.Time) {
 	if s.entries == nil {
-		s.entries = make(map[string]time.Time)
+		s.entries = make(map[string]dedupEntry)
+		return
 	}
 	if len(s.entries) > 0 && (s.lastSweep.IsZero() || now.Sub(s.lastSweep) >= time.Minute) {
-		for k, exp := range s.entries {
-			if !now.Before(exp) {
+		for k, entry := range s.entries {
+			if !now.Before(entry.expiresAt) {
 				delete(s.entries, k)
 			}
 		}
 		s.lastSweep = now
 	}
-	if exp, exists := s.entries[key]; exists && now.Before(exp) {
+}
+
+// Begin atomically acquires an ownership-bound processing lease unless key is
+// already completed or currently leased by another worker.
+func (s *MemoryDedupStore) Begin(_ context.Context, key string, lease time.Duration) (DedupClaim, DedupStatus, error) {
+	now := s.currentTime()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sweepLocked(now)
+
+	if entry, exists := s.entries[key]; exists && now.Before(entry.expiresAt) {
+		if entry.completed {
+			return DedupClaim{}, DedupDuplicate, nil
+		}
+		return DedupClaim{}, DedupInProgress, nil
+	}
+	s.nextToken++
+	tok := strconv.FormatUint(s.nextToken, 36)
+	s.entries[key] = dedupEntry{
+		expiresAt: now.Add(lease),
+		token:     tok,
+		completed: false,
+	}
+	return DedupClaim{Key: key, Token: tok}, DedupAcquired, nil
+}
+
+// Complete marks key completed for ttl if claim still owns the active lease.
+func (s *MemoryDedupStore) Complete(_ context.Context, claim DedupClaim, ttl time.Duration) error {
+	now := s.currentTime()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entry, exists := s.entries[claim.Key]
+	if !exists || entry.completed || entry.token == "" || entry.token != claim.Token {
+		return ErrDedupClaimLost
+	}
+	s.entries[claim.Key] = dedupEntry{
+		expiresAt: now.Add(ttl),
+		token:     claim.Token,
+		completed: true,
+	}
+	return nil
+}
+
+// Abort releases an active processing lease only if it is still owned by claim.
+func (s *MemoryDedupStore) Abort(_ context.Context, claim DedupClaim) error {
+	if claim.Key == "" || claim.Token == "" {
+		return nil
+	}
+	s.mu.Lock()
+	if entry, exists := s.entries[claim.Key]; exists && !entry.completed && entry.token == claim.Token {
+		delete(s.entries, claim.Key)
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+// Claim atomically claims key for ttl if not already active.
+func (s *MemoryDedupStore) Claim(_ context.Context, key string, ttl time.Duration) (bool, error) {
+	now := s.currentTime()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sweepLocked(now)
+
+	if entry, exists := s.entries[key]; exists && now.Before(entry.expiresAt) {
 		return false, nil
 	}
-	s.entries[key] = now.Add(ttl)
+	s.nextToken++
+	s.entries[key] = dedupEntry{
+		expiresAt: now.Add(ttl),
+		token:     strconv.FormatUint(s.nextToken, 36),
+		completed: true,
+	}
 	return true, nil
 }
 
@@ -326,6 +445,17 @@ func (p *Package) WebhookHandler(onEvent WebhookCallback) web.Handler {
 // WebhookHTTPHandler returns a standard net/http Handler for LemonSqueezy webhooks.
 func (p *Package) WebhookHTTPHandler(onEvent WebhookCallback) http.Handler {
 	return NewWebhookHTTPHandler(p.cfg, p.dedup, onEvent)
+}
+
+func readBounded(r io.Reader, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, ErrResponseTooLarge
+	}
+	return b, nil
 }
 
 func validPathSegment(s string) bool {

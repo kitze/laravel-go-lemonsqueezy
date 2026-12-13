@@ -14,6 +14,11 @@ import (
 	"time"
 )
 
+const (
+	maxJSONAPIResponseBytes = 8 << 20
+	defaultMaxPages         = 500
+)
+
 // Client talks to the LemonSqueezy v1 JSON:API and public License API.
 type Client struct {
 	cfg  Config
@@ -53,7 +58,7 @@ func CollectAllPages[T any](
 	fetch func(ctx context.Context, page int) (*ListResponse[T], error),
 ) ([]Resource[T], error) {
 	if maxPages <= 0 {
-		maxPages = 500
+		maxPages = defaultMaxPages
 	}
 	var all []Resource[T]
 	for page := 1; page <= maxPages; page++ {
@@ -64,8 +69,8 @@ func CollectAllPages[T any](
 		if err != nil {
 			return nil, err
 		}
-		if res == nil || len(res.Data) == 0 {
-			break
+		if res == nil {
+			return nil, fmt.Errorf("lemonsqueezy: nil response for page %d", page)
 		}
 		all = append(all, res.Data...)
 		if !res.HasNextPage() {
@@ -75,15 +80,60 @@ func CollectAllPages[T any](
 	return all, nil
 }
 
+func decodeSingleResource[T any](
+	c *Client,
+	ctx context.Context,
+	op, method, path, expectedType string,
+	reqBody any,
+) (*Resource[T], error) {
+	var env struct {
+		Data *Resource[T] `json:"data"`
+	}
+	if err := c.doJSONAPI(ctx, op, method, path, reqBody, &env); err != nil {
+		return nil, err
+	}
+	if env.Data == nil {
+		return nil, fmt.Errorf("lemonsqueezy: decode %s response: missing data resource", op)
+	}
+	if strings.TrimSpace(env.Data.ID.String()) == "" {
+		return nil, fmt.Errorf("lemonsqueezy: decode %s response: missing resource id", op)
+	}
+	if expectedType != "" && env.Data.Type != expectedType {
+		return nil, fmt.Errorf("lemonsqueezy: decode %s response: unexpected resource type %q (want %q)", op, env.Data.Type, expectedType)
+	}
+	return env.Data, nil
+}
+
+func decodeListResource[T any](
+	c *Client,
+	ctx context.Context,
+	op, path string,
+) (*ListResponse[T], error) {
+	var env struct {
+		Meta     ListMeta           `json:"meta"`
+		Links    Links              `json:"links"`
+		Data     *[]Resource[T]     `json:"data"`
+		Included []IncludedResource `json:"included,omitempty"`
+	}
+	if err := c.doJSONAPI(ctx, op, http.MethodGet, path, nil, &env); err != nil {
+		return nil, err
+	}
+	if env.Data == nil || *env.Data == nil {
+		return nil, fmt.Errorf("lemonsqueezy: decode %s response: missing data array", op)
+	}
+	return &ListResponse[T]{
+		Meta:     env.Meta,
+		Links:    env.Links,
+		Data:     *env.Data,
+		Included: env.Included,
+	}, nil
+}
+
 // --- Stores ---
 
 // ListStores lists stores (GET /v1/stores).
 func (c *Client) ListStores(ctx context.Context, opts ListOptions) (*ListResponse[StoreAttributes], error) {
-	var out ListResponse[StoreAttributes]
-	if err := c.doJSONAPI(ctx, "list_stores", http.MethodGet, buildListPath("/v1/stores", opts), nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return decodeListResource[StoreAttributes](c, ctx, "list_stores", buildListPath("/v1/stores", opts))
 }
 
 // GetStore fetches a single store by ID (GET /v1/stores/{id}).
@@ -91,13 +141,7 @@ func (c *Client) GetStore(ctx context.Context, storeID string) (*Resource[StoreA
 	if !validPathSegment(storeID) {
 		return nil, ErrInvalidIdentifier
 	}
-	var env struct {
-		Data Resource[StoreAttributes] `json:"data"`
-	}
-	if err := c.doJSONAPI(ctx, "get_store", http.MethodGet, "/v1/stores/"+url.PathEscape(strings.TrimSpace(storeID)), nil, &env); err != nil {
-		return nil, err
-	}
-	return &env.Data, nil
+	return decodeSingleResource[StoreAttributes](c, ctx, "get_store", http.MethodGet, "/v1/stores/"+url.PathEscape(strings.TrimSpace(storeID)), "stores", nil)
 }
 
 // ValidateCredentials verifies that the configured API key can access storeID.
@@ -119,11 +163,7 @@ func (c *Client) ValidateCredentials(ctx context.Context, storeID string) (bool,
 
 // ListProducts lists products (GET /v1/products).
 func (c *Client) ListProducts(ctx context.Context, opts ListOptions) (*ListResponse[ProductAttributes], error) {
-	var out ListResponse[ProductAttributes]
-	if err := c.doJSONAPI(ctx, "list_products", http.MethodGet, buildListPath("/v1/products", opts), nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return decodeListResource[ProductAttributes](c, ctx, "list_products", buildListPath("/v1/products", opts))
 }
 
 // GetProduct retrieves a single product by ID (GET /v1/products/{id}).
@@ -131,25 +171,16 @@ func (c *Client) GetProduct(ctx context.Context, productID string) (*Resource[Pr
 	if !validPathSegment(productID) {
 		return nil, ErrInvalidIdentifier
 	}
-	var env struct {
-		Data Resource[ProductAttributes] `json:"data"`
-	}
-	if err := c.doJSONAPI(ctx, "get_product", http.MethodGet, "/v1/products/"+url.PathEscape(strings.TrimSpace(productID)), nil, &env); err != nil {
-		return nil, err
-	}
-	return &env.Data, nil
+	return decodeSingleResource[ProductAttributes](c, ctx, "get_product", http.MethodGet, "/v1/products/"+url.PathEscape(strings.TrimSpace(productID)), "products", nil)
 }
 
-// GetProductVariants fetches products with included variants (GET /v1/products?include=variants)
-// and returns a sorted flat list of VariantOption items.
+// GetProductVariants fetches all pages of products with included variants
+// (GET /v1/products?include=variants) and returns a globally sorted flat list
+// of VariantOption items.
 func (c *Client) GetProductVariants(ctx context.Context, storeID ...string) ([]VariantOption, error) {
 	opts := ListOptions{Include: []string{"variants"}}
 	if len(storeID) > 0 && strings.TrimSpace(storeID[0]) != "" {
 		opts.Filter = map[string]string{"store_id": strings.TrimSpace(storeID[0])}
-	}
-	res, err := c.ListProducts(ctx, opts)
-	if err != nil {
-		return nil, err
 	}
 
 	type variantRel struct {
@@ -159,41 +190,107 @@ func (c *Client) GetProductVariants(ctx context.Context, storeID ...string) ([]V
 			} `json:"data"`
 		} `json:"variants"`
 	}
+	type rawVariant struct {
+		id    string
+		attrs VariantAttributes
+	}
+
+	productNames := make(map[string]string)
 	variantParent := make(map[string]struct{ id, name string })
-	for _, prod := range res.Data {
-		var rel variantRel
-		if len(prod.Relationships) > 0 && json.Unmarshal(prod.Relationships, &rel) == nil {
-			for _, v := range rel.Variants.Data {
-				variantParent[v.ID.String()] = struct{ id, name string }{
-					id:   prod.ID.String(),
-					name: prod.Attributes.Name,
+	seenVariants := make(map[string]struct{})
+	var rawVariants []rawVariant
+
+	page := 1
+	for pageCount := 0; ; pageCount++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if pageCount >= defaultMaxPages {
+			return nil, fmt.Errorf("lemonsqueezy: get_product_variants exceeded maximum page limit (%d)", defaultMaxPages)
+		}
+		pageOpts := opts
+		if page > 1 {
+			pageOpts.PageNumber = page
+		}
+		res, err := c.ListProducts(ctx, pageOpts)
+		if err != nil {
+			return nil, err
+		}
+
+		for _, prod := range res.Data {
+			pid := prod.ID.String()
+			if pid != "" && prod.Attributes.Name != "" {
+				productNames[pid] = prod.Attributes.Name
+			}
+			relBytes := bytes.TrimSpace(prod.Relationships)
+			if len(relBytes) > 0 && !bytes.Equal(relBytes, []byte("null")) {
+				var rel variantRel
+				if err := json.Unmarshal(relBytes, &rel); err != nil {
+					return nil, fmt.Errorf("lemonsqueezy: decode product %s relationships: %w", pid, err)
+				}
+				for _, v := range rel.Variants.Data {
+					variantParent[v.ID.String()] = struct{ id, name string }{
+						id:   pid,
+						name: prod.Attributes.Name,
+					}
 				}
 			}
 		}
+
+		for _, inc := range res.Included {
+			if inc.Type != "variants" {
+				continue
+			}
+			vid := inc.ID.String()
+			attrsBytes := bytes.TrimSpace(inc.Attributes)
+			if len(attrsBytes) == 0 || attrsBytes[0] != '{' {
+				return nil, fmt.Errorf("lemonsqueezy: decode variant %s: attributes must be a JSON object", vid)
+			}
+			var va VariantAttributes
+			if err := json.Unmarshal(attrsBytes, &va); err != nil {
+				return nil, fmt.Errorf("lemonsqueezy: decode variant %s: %w", vid, err)
+			}
+			if vid != "" {
+				if _, dup := seenVariants[vid]; dup {
+					continue
+				}
+				seenVariants[vid] = struct{}{}
+			}
+			rawVariants = append(rawVariants, rawVariant{id: vid, attrs: va})
+		}
+
+		if !res.HasNextPage() {
+			break
+		}
+		nextPage := res.NextPageNumber()
+		if nextPage <= page {
+			return nil, fmt.Errorf("lemonsqueezy: get_product_variants pagination did not advance past page %d", page)
+		}
+		page = nextPage
 	}
 
-	out := make([]VariantOption, 0)
-	for _, inc := range res.Included {
-		if inc.Type != "variants" {
-			continue
-		}
-		var va VariantAttributes
-		if err := json.Unmarshal(inc.Attributes, &va); err != nil {
-			continue
-		}
+	out := make([]VariantOption, 0, len(rawVariants))
+	for _, rv := range rawVariants {
 		prodID := ""
 		prodName := "Unknown Product"
-		if parent, ok := variantParent[inc.ID.String()]; ok {
+		if parent, ok := variantParent[rv.id]; ok {
 			prodID = parent.id
-			prodName = parent.name
-		} else if va.ProductID > 0 {
-			prodID = strconv.FormatInt(va.ProductID, 10)
+			if parent.name != "" {
+				prodName = parent.name
+			} else if name, ok := productNames[prodID]; ok && name != "" {
+				prodName = name
+			}
+		} else if rv.attrs.ProductID > 0 {
+			prodID = strconv.FormatInt(rv.attrs.ProductID, 10)
+			if name, ok := productNames[prodID]; ok && name != "" {
+				prodName = name
+			}
 		}
 		out = append(out, VariantOption{
-			ID:             inc.ID.String(),
-			Name:           va.Name,
-			Price:          va.Price,
-			IsSubscription: va.IsSubscription,
+			ID:             rv.id,
+			Name:           rv.attrs.Name,
+			Price:          rv.attrs.Price,
+			IsSubscription: rv.attrs.IsSubscription,
 			ProductName:    prodName,
 			ProductID:      prodID,
 		})
@@ -210,11 +307,7 @@ func (c *Client) GetProductVariants(ctx context.Context, storeID ...string) ([]V
 
 // ListVariants lists variants (GET /v1/variants).
 func (c *Client) ListVariants(ctx context.Context, opts ListOptions) (*ListResponse[VariantAttributes], error) {
-	var out ListResponse[VariantAttributes]
-	if err := c.doJSONAPI(ctx, "list_variants", http.MethodGet, buildListPath("/v1/variants", opts), nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return decodeListResource[VariantAttributes](c, ctx, "list_variants", buildListPath("/v1/variants", opts))
 }
 
 // GetVariant retrieves a single variant by ID (GET /v1/variants/{id}).
@@ -222,24 +315,14 @@ func (c *Client) GetVariant(ctx context.Context, variantID string) (*Resource[Va
 	if !validPathSegment(variantID) {
 		return nil, ErrInvalidIdentifier
 	}
-	var env struct {
-		Data Resource[VariantAttributes] `json:"data"`
-	}
-	if err := c.doJSONAPI(ctx, "get_variant", http.MethodGet, "/v1/variants/"+url.PathEscape(strings.TrimSpace(variantID)), nil, &env); err != nil {
-		return nil, err
-	}
-	return &env.Data, nil
+	return decodeSingleResource[VariantAttributes](c, ctx, "get_variant", http.MethodGet, "/v1/variants/"+url.PathEscape(strings.TrimSpace(variantID)), "variants", nil)
 }
 
 // --- Orders ---
 
 // ListOrders lists orders (GET /v1/orders).
 func (c *Client) ListOrders(ctx context.Context, opts ListOptions) (*ListResponse[OrderAttributes], error) {
-	var out ListResponse[OrderAttributes]
-	if err := c.doJSONAPI(ctx, "list_orders", http.MethodGet, buildListPath("/v1/orders", opts), nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return decodeListResource[OrderAttributes](c, ctx, "list_orders", buildListPath("/v1/orders", opts))
 }
 
 // GetOrder retrieves a single order by ID (GET /v1/orders/{id}).
@@ -247,24 +330,14 @@ func (c *Client) GetOrder(ctx context.Context, orderID string) (*Resource[OrderA
 	if !validPathSegment(orderID) {
 		return nil, ErrInvalidIdentifier
 	}
-	var env struct {
-		Data Resource[OrderAttributes] `json:"data"`
-	}
-	if err := c.doJSONAPI(ctx, "get_order", http.MethodGet, "/v1/orders/"+url.PathEscape(strings.TrimSpace(orderID)), nil, &env); err != nil {
-		return nil, err
-	}
-	return &env.Data, nil
+	return decodeSingleResource[OrderAttributes](c, ctx, "get_order", http.MethodGet, "/v1/orders/"+url.PathEscape(strings.TrimSpace(orderID)), "orders", nil)
 }
 
 // --- Subscriptions ---
 
 // ListSubscriptions lists subscriptions (GET /v1/subscriptions).
 func (c *Client) ListSubscriptions(ctx context.Context, opts ListOptions) (*ListResponse[SubscriptionAttributes], error) {
-	var out ListResponse[SubscriptionAttributes]
-	if err := c.doJSONAPI(ctx, "list_subscriptions", http.MethodGet, buildListPath("/v1/subscriptions", opts), nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return decodeListResource[SubscriptionAttributes](c, ctx, "list_subscriptions", buildListPath("/v1/subscriptions", opts))
 }
 
 // GetSubscription retrieves a single subscription by ID (GET /v1/subscriptions/{id}).
@@ -272,13 +345,7 @@ func (c *Client) GetSubscription(ctx context.Context, subscriptionID string) (*R
 	if !validPathSegment(subscriptionID) {
 		return nil, ErrInvalidIdentifier
 	}
-	var env struct {
-		Data Resource[SubscriptionAttributes] `json:"data"`
-	}
-	if err := c.doJSONAPI(ctx, "get_subscription", http.MethodGet, "/v1/subscriptions/"+url.PathEscape(strings.TrimSpace(subscriptionID)), nil, &env); err != nil {
-		return nil, err
-	}
-	return &env.Data, nil
+	return decodeSingleResource[SubscriptionAttributes](c, ctx, "get_subscription", http.MethodGet, "/v1/subscriptions/"+url.PathEscape(strings.TrimSpace(subscriptionID)), "subscriptions", nil)
 }
 
 // UpdateSubscription updates a subscription via JSON:API PATCH /v1/subscriptions/{id}.
@@ -294,13 +361,7 @@ func (c *Client) UpdateSubscription(ctx context.Context, subscriptionID string, 
 			"attributes": req,
 		},
 	}
-	var env struct {
-		Data Resource[SubscriptionAttributes] `json:"data"`
-	}
-	if err := c.doJSONAPI(ctx, "update_subscription", http.MethodPatch, "/v1/subscriptions/"+url.PathEscape(id), payload, &env); err != nil {
-		return nil, err
-	}
-	return &env.Data, nil
+	return decodeSingleResource[SubscriptionAttributes](c, ctx, "update_subscription", http.MethodPatch, "/v1/subscriptions/"+url.PathEscape(id), "subscriptions", payload)
 }
 
 // CancelSubscription cancels a subscription (DELETE /v1/subscriptions/{id}).
@@ -308,24 +369,14 @@ func (c *Client) CancelSubscription(ctx context.Context, subscriptionID string) 
 	if !validPathSegment(subscriptionID) {
 		return nil, ErrInvalidIdentifier
 	}
-	var env struct {
-		Data Resource[SubscriptionAttributes] `json:"data"`
-	}
-	if err := c.doJSONAPI(ctx, "cancel_subscription", http.MethodDelete, "/v1/subscriptions/"+url.PathEscape(strings.TrimSpace(subscriptionID)), nil, &env); err != nil {
-		return nil, err
-	}
-	return &env.Data, nil
+	return decodeSingleResource[SubscriptionAttributes](c, ctx, "cancel_subscription", http.MethodDelete, "/v1/subscriptions/"+url.PathEscape(strings.TrimSpace(subscriptionID)), "subscriptions", nil)
 }
 
 // --- Checkouts ---
 
 // ListCheckouts lists checkouts (GET /v1/checkouts).
 func (c *Client) ListCheckouts(ctx context.Context, opts ListOptions) (*ListResponse[CheckoutAttributes], error) {
-	var out ListResponse[CheckoutAttributes]
-	if err := c.doJSONAPI(ctx, "list_checkouts", http.MethodGet, buildListPath("/v1/checkouts", opts), nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return decodeListResource[CheckoutAttributes](c, ctx, "list_checkouts", buildListPath("/v1/checkouts", opts))
 }
 
 // GetCheckout retrieves a single checkout by ID (GET /v1/checkouts/{id}).
@@ -333,13 +384,7 @@ func (c *Client) GetCheckout(ctx context.Context, checkoutID string) (*Resource[
 	if !validPathSegment(checkoutID) {
 		return nil, ErrInvalidIdentifier
 	}
-	var env struct {
-		Data Resource[CheckoutAttributes] `json:"data"`
-	}
-	if err := c.doJSONAPI(ctx, "get_checkout", http.MethodGet, "/v1/checkouts/"+url.PathEscape(strings.TrimSpace(checkoutID)), nil, &env); err != nil {
-		return nil, err
-	}
-	return &env.Data, nil
+	return decodeSingleResource[CheckoutAttributes](c, ctx, "get_checkout", http.MethodGet, "/v1/checkouts/"+url.PathEscape(strings.TrimSpace(checkoutID)), "checkouts", nil)
 }
 
 // CreateCheckout creates a hosted LemonSqueezy checkout (POST /v1/checkouts).
@@ -367,24 +412,14 @@ func (c *Client) CreateCheckout(ctx context.Context, req CreateCheckoutRequest) 
 			},
 		},
 	}
-	var env struct {
-		Data Resource[CheckoutAttributes] `json:"data"`
-	}
-	if err := c.doJSONAPI(ctx, "create_checkout", http.MethodPost, "/v1/checkouts", payload, &env); err != nil {
-		return nil, err
-	}
-	return &env.Data, nil
+	return decodeSingleResource[CheckoutAttributes](c, ctx, "create_checkout", http.MethodPost, "/v1/checkouts", "checkouts", payload)
 }
 
 // --- Customers ---
 
 // ListCustomers lists customers (GET /v1/customers).
 func (c *Client) ListCustomers(ctx context.Context, opts ListOptions) (*ListResponse[CustomerAttributes], error) {
-	var out ListResponse[CustomerAttributes]
-	if err := c.doJSONAPI(ctx, "list_customers", http.MethodGet, buildListPath("/v1/customers", opts), nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return decodeListResource[CustomerAttributes](c, ctx, "list_customers", buildListPath("/v1/customers", opts))
 }
 
 // GetCustomer retrieves a single customer by ID (GET /v1/customers/{id}).
@@ -392,13 +427,7 @@ func (c *Client) GetCustomer(ctx context.Context, customerID string) (*Resource[
 	if !validPathSegment(customerID) {
 		return nil, ErrInvalidIdentifier
 	}
-	var env struct {
-		Data Resource[CustomerAttributes] `json:"data"`
-	}
-	if err := c.doJSONAPI(ctx, "get_customer", http.MethodGet, "/v1/customers/"+url.PathEscape(strings.TrimSpace(customerID)), nil, &env); err != nil {
-		return nil, err
-	}
-	return &env.Data, nil
+	return decodeSingleResource[CustomerAttributes](c, ctx, "get_customer", http.MethodGet, "/v1/customers/"+url.PathEscape(strings.TrimSpace(customerID)), "customers", nil)
 }
 
 // CreateCustomer creates a customer (POST /v1/customers).
@@ -424,24 +453,14 @@ func (c *Client) CreateCustomer(ctx context.Context, req CreateCustomerRequest) 
 			},
 		},
 	}
-	var env struct {
-		Data Resource[CustomerAttributes] `json:"data"`
-	}
-	if err := c.doJSONAPI(ctx, "create_customer", http.MethodPost, "/v1/customers", payload, &env); err != nil {
-		return nil, err
-	}
-	return &env.Data, nil
+	return decodeSingleResource[CustomerAttributes](c, ctx, "create_customer", http.MethodPost, "/v1/customers", "customers", payload)
 }
 
 // --- License Keys (REST API v1) ---
 
 // ListLicenseKeys lists license keys (GET /v1/license-keys).
 func (c *Client) ListLicenseKeys(ctx context.Context, opts ListOptions) (*ListResponse[LicenseKeyAttributes], error) {
-	var out ListResponse[LicenseKeyAttributes]
-	if err := c.doJSONAPI(ctx, "list_license_keys", http.MethodGet, buildListPath("/v1/license-keys", opts), nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return decodeListResource[LicenseKeyAttributes](c, ctx, "list_license_keys", buildListPath("/v1/license-keys", opts))
 }
 
 // GetLicenseKey retrieves a single license key resource by ID (GET /v1/license-keys/{id}).
@@ -449,13 +468,7 @@ func (c *Client) GetLicenseKey(ctx context.Context, licenseKeyID string) (*Resou
 	if !validPathSegment(licenseKeyID) {
 		return nil, ErrInvalidIdentifier
 	}
-	var env struct {
-		Data Resource[LicenseKeyAttributes] `json:"data"`
-	}
-	if err := c.doJSONAPI(ctx, "get_license_key", http.MethodGet, "/v1/license-keys/"+url.PathEscape(strings.TrimSpace(licenseKeyID)), nil, &env); err != nil {
-		return nil, err
-	}
-	return &env.Data, nil
+	return decodeSingleResource[LicenseKeyAttributes](c, ctx, "get_license_key", http.MethodGet, "/v1/license-keys/"+url.PathEscape(strings.TrimSpace(licenseKeyID)), "license-keys", nil)
 }
 
 func (c *Client) doJSONAPI(ctx context.Context, op, method, path string, reqBody, out any) error {
@@ -497,14 +510,22 @@ func (c *Client) doJSONAPI(ctx context.Context, op, method, path string, reqBody
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	respBytes, err := readBounded(resp.Body, maxJSONAPIResponseBytes)
 	if err != nil {
-		return &APIError{
+		status := resp.StatusCode
+		if status >= 200 && status < 300 {
+			status = http.StatusBadGateway
+		}
+		apiErr := &APIError{
 			Operation: op,
-			Status:    http.StatusBadGateway,
+			Status:    status,
 			Message:   fmt.Sprintf("lemonsqueezy: %s read body error", op),
 			Err:       err,
 		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			apiErr.RetryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
+		}
+		return apiErr
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -530,8 +551,15 @@ func (c *Client) doJSONAPI(ctx context.Context, op, method, path string, reqBody
 		return apiErr
 	}
 
-	if out != nil && len(bytes.TrimSpace(respBytes)) > 0 {
-		if err := json.Unmarshal(respBytes, out); err != nil {
+	if out != nil {
+		trimmed := bytes.TrimSpace(respBytes)
+		if len(trimmed) == 0 {
+			return fmt.Errorf("lemonsqueezy: decode %s response: empty body", op)
+		}
+		if trimmed[0] != '{' {
+			return fmt.Errorf("lemonsqueezy: decode %s response: expected JSON object", op)
+		}
+		if err := json.Unmarshal(trimmed, out); err != nil {
 			return fmt.Errorf("lemonsqueezy: decode %s response: %w", op, err)
 		}
 	}

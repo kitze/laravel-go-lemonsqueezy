@@ -1,12 +1,14 @@
 package lemonsqueezy
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -64,9 +66,9 @@ func (e *WebhookEvent) EventName() string {
 }
 
 // EventID returns meta.webhook_id if present, otherwise a deterministic key
-// built from event_name, data.id, and updated_at/created_at. When timestamps
-// are absent, a SHA-256 digest of the raw payload (or data.attributes) is
-// included so distinct deliveries without timestamps do not collide.
+// built from event_name, data.id, and updated_at. When updated_at is absent,
+// a SHA-256 digest of the canonicalized payload (or data.attributes) is
+// included so distinct updates sharing only created_at do not collide.
 func (e *WebhookEvent) EventID() string {
 	if e == nil {
 		return ""
@@ -77,18 +79,20 @@ func (e *WebhookEvent) EventID() string {
 	ts := ""
 	var tsFields struct {
 		UpdatedAt string `json:"updated_at"`
-		CreatedAt string `json:"created_at"`
 	}
 	if len(e.Data.Attributes) > 0 && json.Unmarshal(e.Data.Attributes, &tsFields) == nil {
 		ts = strings.TrimSpace(tsFields.UpdatedAt)
-		if ts == "" {
-			ts = strings.TrimSpace(tsFields.CreatedAt)
-		}
 	}
 	if ts == "" {
 		src := e.RawBody
 		if len(src) == 0 {
 			src = e.Data.Attributes
+		}
+		var canonical any
+		if json.Unmarshal(src, &canonical) == nil {
+			if norm, err := json.Marshal(canonical); err == nil {
+				src = norm
+			}
 		}
 		sum := sha256.Sum256(src)
 		ts = "sha256:" + hex.EncodeToString(sum[:])
@@ -162,13 +166,18 @@ func ParseWebhookEvent(body []byte) (*WebhookEvent, error) {
 	ev.Meta.EventName = strings.TrimSpace(ev.Meta.EventName)
 	ev.Meta.WebhookID = strings.TrimSpace(ev.Meta.WebhookID)
 	ev.Data.Type = strings.TrimSpace(ev.Data.Type)
-	if ev.Meta.EventName == "" || len(ev.Data.Attributes) == 0 {
+	attrs := bytes.TrimSpace(ev.Data.Attributes)
+	if ev.Meta.EventName == "" || len(attrs) == 0 || attrs[0] != '{' || strings.TrimSpace(ev.Data.ID.String()) == "" {
 		return nil, ErrWebhookInvalidPayload
 	}
+	ev.Data.Attributes = attrs
 	ev.RawBody = append([]byte(nil), body...)
 
 	switch ev.Meta.EventName {
 	case "order_created", "order_refunded":
+		if ev.Data.Type != "" && ev.Data.Type != "orders" {
+			return nil, ErrWebhookInvalidPayload
+		}
 		var order OrderAttributes
 		if err := json.Unmarshal(ev.Data.Attributes, &order); err != nil {
 			return nil, ErrWebhookInvalidPayload
@@ -183,6 +192,9 @@ func ParseWebhookEvent(body []byte) (*WebhookEvent, error) {
 		"subscription_paused",
 		"subscription_unpaused",
 		"subscription_plan_changed":
+		if ev.Data.Type != "" && ev.Data.Type != "subscriptions" {
+			return nil, ErrWebhookInvalidPayload
+		}
 		var sub SubscriptionAttributes
 		if err := json.Unmarshal(ev.Data.Attributes, &sub); err != nil {
 			return nil, ErrWebhookInvalidPayload
@@ -193,6 +205,9 @@ func ParseWebhookEvent(body []byte) (*WebhookEvent, error) {
 		"subscription_payment_failed",
 		"subscription_payment_recovered",
 		"subscription_payment_refunded":
+		if ev.Data.Type != "" && ev.Data.Type != "subscription-invoices" {
+			return nil, ErrWebhookInvalidPayload
+		}
 		var inv SubscriptionInvoiceAttributes
 		if err := json.Unmarshal(ev.Data.Attributes, &inv); err != nil {
 			return nil, ErrWebhookInvalidPayload
@@ -200,6 +215,9 @@ func ParseWebhookEvent(body []byte) (*WebhookEvent, error) {
 		ev.SubscriptionInvoice = &inv
 
 	case "license_key_created", "license_key_updated":
+		if ev.Data.Type != "" && ev.Data.Type != "license-keys" {
+			return nil, ErrWebhookInvalidPayload
+		}
 		var lk LicenseKeyAttributes
 		if err := json.Unmarshal(ev.Data.Attributes, &lk); err != nil {
 			return nil, ErrWebhookInvalidPayload
@@ -238,12 +256,20 @@ func ParseWebhookEvent(body []byte) (*WebhookEvent, error) {
 // WebhookCallback handles a verified, deduplicated LemonSqueezy webhook event.
 type WebhookCallback func(ctx context.Context, event *WebhookEvent) error
 
+func resolveDedupStore(cfg Config, store DedupStore) DedupStore {
+	if store != nil {
+		return store
+	}
+	if cfg.DedupStore != nil {
+		return cfg.DedupStore
+	}
+	return NewMemoryDedupStore()
+}
+
 // NewWebhookHandler returns a Laravel web.Handler verifying X-Signature HMAC-SHA256
 // signatures, suppressing duplicates atomically, and invoking onEvent.
 func NewWebhookHandler(cfg Config, dedup DedupStore, onEvent WebhookCallback) web.Handler {
-	if dedup == nil {
-		dedup = NewMemoryDedupStore()
-	}
+	dedup = resolveDedupStore(cfg, dedup)
 	return func(r *web.Request) *web.Response {
 		status, payload, err := ProcessWebhookRequest(r.Context(), cfg, dedup, r.Request, onEvent)
 		if err != nil {
@@ -258,9 +284,7 @@ func NewWebhookHandler(cfg Config, dedup DedupStore, onEvent WebhookCallback) we
 
 // NewWebhookHTTPHandler returns a standard net/http Handler for LemonSqueezy webhooks.
 func NewWebhookHTTPHandler(cfg Config, dedup DedupStore, onEvent WebhookCallback) http.Handler {
-	if dedup == nil {
-		dedup = NewMemoryDedupStore()
-	}
+	dedup = resolveDedupStore(cfg, dedup)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		status, payload, err := ProcessWebhookRequest(r.Context(), cfg, dedup, r, onEvent)
 		w.Header().Set("Content-Type", "application/json")
@@ -327,56 +351,164 @@ func ProcessWebhookRequest(
 		return 0, nil, err
 	}
 
+	if dedup == nil {
+		dedup = cfg.DedupStore
+	}
 	dedupID := event.EventID()
-	completed := false
-	if dedup != nil && dedupID != "" {
-		dedupKey := "lemonsqueezy:webhook:" + dedupID
-		inflightKey := dedupKey + ":inflight"
-		dedupTTL := cfg.DedupTTL()
-
-		releaseKey := func(key string) {
-			baseCtx := ctx
-			if baseCtx == nil {
-				baseCtx = context.Background()
+	if dedup == nil || dedupID == "" {
+		if onEvent != nil {
+			if err := onEvent(ctx, event); err != nil {
+				return 0, nil, err
 			}
-			relCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
-			defer cancel()
-			_ = dedup.Release(relCtx, key)
 		}
+		return http.StatusOK, map[string]any{"received": true}, nil
+	}
 
-		inflightTTL := min(dedupTTL, 5*time.Minute)
-		if inflightTTL < time.Second {
-			inflightTTL = time.Second
-		}
-		inflightClaimed, err := dedup.Claim(ctx, inflightKey, inflightTTL)
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	dedupKey := "lemonsqueezy:webhook:" + dedupID
+	dedupTTL := cfg.DedupTTL()
+	inflightTTL := min(dedupTTL, 5*time.Minute)
+	if inflightTTL < time.Second {
+		inflightTTL = time.Second
+	}
+
+	// Prefer LeaseDedupStore so completion is only recorded AFTER onEvent succeeds
+	// and ownership tokens prevent expired workers from releasing a newer worker's lease.
+	if leaseStore, ok := dedup.(LeaseDedupStore); ok {
+		claim, status, err := leaseStore.Begin(baseCtx, dedupKey, inflightTTL)
 		if err != nil {
 			return 0, nil, err
 		}
-		if !inflightClaimed {
+		switch status {
+		case DedupDuplicate:
+			return http.StatusOK, map[string]any{"received": true, "duplicate": true}, nil
+		case DedupInProgress:
 			return 0, nil, ErrWebhookInProgress
 		}
-		defer releaseKey(inflightKey)
 
-		claimed, err := dedup.Claim(ctx, dedupKey, dedupTTL)
-		if err != nil {
-			return 0, nil, err
+		completed := false
+		aborted := false
+		abortLease := func() error {
+			if aborted || completed {
+				return nil
+			}
+			aborted = true
+			relCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+			defer cancel()
+			return leaseStore.Abort(relCtx, claim)
 		}
-		if !claimed {
-			return http.StatusOK, map[string]any{"received": true, "duplicate": true}, nil
-		}
+		// Ensure panics inside onEvent still abort the active lease.
 		defer func() {
-			if !completed {
-				releaseKey(dedupKey)
+			if !completed && !aborted {
+				_ = abortLease()
 			}
 		}()
+
+		if onEvent != nil {
+			if err := onEvent(ctx, event); err != nil {
+				if abortErr := abortLease(); abortErr != nil {
+					return 0, nil, errors.Join(err, fmt.Errorf("lemonsqueezy: webhook dedup abort failed: %w", abortErr))
+				}
+				return 0, nil, err
+			}
+		}
+
+		compCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+		defer cancel()
+		if err := leaseStore.Complete(compCtx, claim, dedupTTL); err != nil {
+			if !errors.Is(err, ErrDedupClaimLost) {
+				if abortErr := abortLease(); abortErr != nil {
+					return 0, nil, errors.Join(fmt.Errorf("lemonsqueezy: webhook dedup complete failed: %w", err), fmt.Errorf("lemonsqueezy: webhook dedup abort failed: %w", abortErr))
+				}
+			} else {
+				aborted = true
+			}
+			return 0, nil, fmt.Errorf("lemonsqueezy: webhook dedup complete failed: %w", err)
+		}
+		completed = true
+		return http.StatusOK, map[string]any{"received": true}, nil
 	}
+
+	// Legacy DedupStore fallback (Claim/Release only).
+	inflightKey := dedupKey + ":inflight"
+	releaseKey := func(key string) error {
+		relCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+		defer cancel()
+		return dedup.Release(relCtx, key)
+	}
+
+	inflightClaimed, err := dedup.Claim(baseCtx, inflightKey, inflightTTL)
+	if err != nil {
+		return 0, nil, err
+	}
+	if !inflightClaimed {
+		return 0, nil, ErrWebhookInProgress
+	}
+	inflightReleased := false
+	releaseInflight := func() error {
+		if inflightReleased {
+			return nil
+		}
+		inflightReleased = true
+		return releaseKey(inflightKey)
+	}
+	defer func() {
+		if !inflightReleased {
+			_ = releaseInflight()
+		}
+	}()
+
+	claimed, err := dedup.Claim(baseCtx, dedupKey, dedupTTL)
+	if err != nil {
+		if relErr := releaseInflight(); relErr != nil {
+			return 0, nil, errors.Join(err, fmt.Errorf("lemonsqueezy: webhook inflight release failed: %w", relErr))
+		}
+		return 0, nil, err
+	}
+	if !claimed {
+		if relErr := releaseInflight(); relErr != nil {
+			return 0, nil, fmt.Errorf("lemonsqueezy: webhook inflight release failed: %w", relErr)
+		}
+		return http.StatusOK, map[string]any{"received": true, "duplicate": true}, nil
+	}
+
+	completed := false
+	dedupReleased := false
+	releaseDedup := func() error {
+		if dedupReleased || completed {
+			return nil
+		}
+		dedupReleased = true
+		return releaseKey(dedupKey)
+	}
+	defer func() {
+		if !completed && !dedupReleased {
+			_ = releaseDedup()
+		}
+	}()
 
 	if onEvent != nil {
 		if err := onEvent(ctx, event); err != nil {
+			var relErrs []error
+			if relErr := releaseDedup(); relErr != nil {
+				relErrs = append(relErrs, fmt.Errorf("lemonsqueezy: webhook dedup release failed: %w", relErr))
+			}
+			if relErr := releaseInflight(); relErr != nil {
+				relErrs = append(relErrs, fmt.Errorf("lemonsqueezy: webhook inflight release failed: %w", relErr))
+			}
+			if len(relErrs) > 0 {
+				return 0, nil, errors.Join(append([]error{err}, relErrs...)...)
+			}
 			return 0, nil, err
 		}
 	}
 	completed = true
+	if relErr := releaseInflight(); relErr != nil {
+		return 0, nil, fmt.Errorf("lemonsqueezy: webhook inflight release failed: %w", relErr)
+	}
 
 	return http.StatusOK, map[string]any{"received": true}, nil
 }

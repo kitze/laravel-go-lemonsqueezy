@@ -3,6 +3,7 @@ package lemonsqueezy
 import (
 	"bytes"
 	"encoding/json"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -98,7 +99,8 @@ func (r ListResponse[T]) HasNextPage() bool {
 	return strings.TrimSpace(r.Links.Next) != ""
 }
 
-// NextPageNumber returns the next 1-based page number, or 0 if there is no next page.
+// NextPageNumber returns the next 1-based page number, or 0 if there is no next page
+// or the next link does not encode a valid positive page number.
 func (r ListResponse[T]) NextPageNumber() int {
 	if !r.HasNextPage() {
 		return 0
@@ -106,7 +108,15 @@ func (r ListResponse[T]) NextPageNumber() int {
 	if r.Meta.Page.CurrentPage > 0 {
 		return r.Meta.Page.CurrentPage + 1
 	}
-	return 2
+	u, err := url.Parse(strings.TrimSpace(r.Links.Next))
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(u.Query().Get("page[number]")))
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }
 
 // ListOptions configures JSON:API pagination, filtering, and includes.
@@ -370,10 +380,41 @@ type CreateCustomerRequest struct {
 
 // UpdateSubscriptionRequest updates a LemonSqueezy subscription via PATCH /v1/subscriptions/{id}.
 type UpdateSubscriptionRequest struct {
-	VariantID          *int           `json:"variant_id,omitempty"`
-	Cancelled          *bool          `json:"cancelled,omitempty"`
-	Pause              map[string]any `json:"pause,omitempty"`
-	BillingAnchor      *int           `json:"billing_anchor,omitempty"`
-	InvoiceImmediately *bool          `json:"invoice_immediately,omitempty"`
-	DisableProrations  *bool          `json:"disable_prorations,omitempty"`
+	VariantID *int  `json:"variant_id,omitempty"`
+	Cancelled *bool `json:"cancelled,omitempty"`
+	// Pause sets a pause configuration object when non-empty.
+	Pause map[string]any `json:"pause,omitempty"`
+	// ClearPause encodes an explicit `"pause": null` to unpause a subscription.
+	ClearPause         bool  `json:"-"`
+	BillingAnchor      *int  `json:"billing_anchor,omitempty"`
+	InvoiceImmediately *bool `json:"invoice_immediately,omitempty"`
+	DisableProrations  *bool `json:"disable_prorations,omitempty"`
+}
+
+// MarshalJSON encodes UpdateSubscriptionRequest, emitting `"pause": null` when
+// ClearPause is true, `"pause": {...}` when Pause is populated, and omitting
+// `"pause"` otherwise.
+func (r UpdateSubscriptionRequest) MarshalJSON() ([]byte, error) {
+	out := make(map[string]any)
+	if r.VariantID != nil {
+		out["variant_id"] = *r.VariantID
+	}
+	if r.Cancelled != nil {
+		out["cancelled"] = *r.Cancelled
+	}
+	if r.ClearPause {
+		out["pause"] = nil
+	} else if len(r.Pause) > 0 {
+		out["pause"] = r.Pause
+	}
+	if r.BillingAnchor != nil {
+		out["billing_anchor"] = *r.BillingAnchor
+	}
+	if r.InvoiceImmediately != nil {
+		out["invoice_immediately"] = *r.InvoiceImmediately
+	}
+	if r.DisableProrations != nil {
+		out["disable_prorations"] = *r.DisableProrations
+	}
+	return json.Marshal(out)
 }

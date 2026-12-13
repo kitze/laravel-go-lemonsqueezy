@@ -165,6 +165,32 @@ type DeactivateLicenseResponse struct {
 	StatusCode  int             `json:"-"`
 }
 
+const maxLicenseResponseBytes = 2 << 20
+
+type activateLicenseWire struct {
+	Activated  *bool            `json:"activated"`
+	Error      *string          `json:"error"`
+	LicenseKey *LicenseKeyInfo  `json:"license_key"`
+	Instance   *LicenseInstance `json:"instance"`
+	Meta       *LicenseMeta     `json:"meta"`
+}
+
+type validateLicenseWire struct {
+	Valid      *bool            `json:"valid"`
+	Error      *string          `json:"error"`
+	LicenseKey *LicenseKeyInfo  `json:"license_key"`
+	Instance   *LicenseInstance `json:"instance"`
+	Meta       *LicenseMeta     `json:"meta"`
+	VariantID  FlexID           `json:"variant_id"`
+}
+
+type deactivateLicenseWire struct {
+	Deactivated *bool           `json:"deactivated"`
+	Error       *string         `json:"error"`
+	LicenseKey  *LicenseKeyInfo `json:"license_key"`
+	Meta        *LicenseMeta    `json:"meta"`
+}
+
 // ActivateLicense activates a LemonSqueezy license key instance via POST /v1/licenses/activate.
 // Works publicly without requiring an API key; sends Authorization if configured.
 func (c *Client) ActivateLicense(ctx context.Context, req ActivateLicenseRequest) (*ActivateLicenseResponse, error) {
@@ -177,12 +203,28 @@ func (c *Client) ActivateLicense(ctx context.Context, req ActivateLicenseRequest
 		"license_key":   req.LicenseKey,
 		"instance_name": req.InstanceName,
 	}
-	var out ActivateLicenseResponse
-	status, err := c.doLicense(ctx, "activate_license", "/v1/licenses/activate", fields, req.UseForm || c.cfg.UseFormForLicenses, &out)
+	var wire activateLicenseWire
+	status, err := c.doLicense(ctx, "activate_license", "/v1/licenses/activate", fields, req.UseForm || c.cfg.UseFormForLicenses, &wire, func(status int) bool {
+		if status >= 200 && status < 300 {
+			return wire.Activated != nil
+		}
+		return wire.Activated != nil || (wire.Error != nil && strings.TrimSpace(*wire.Error) != "")
+	})
 	if err != nil {
 		return nil, err
 	}
-	out.StatusCode = status
+	out := ActivateLicenseResponse{
+		LicenseKey: wire.LicenseKey,
+		Instance:   wire.Instance,
+		Meta:       wire.Meta,
+		StatusCode: status,
+	}
+	if wire.Activated != nil {
+		out.Activated = *wire.Activated
+	}
+	if wire.Error != nil {
+		out.Error = *wire.Error
+	}
 	return &out, nil
 }
 
@@ -198,12 +240,29 @@ func (c *Client) ValidateLicense(ctx context.Context, req ValidateLicenseRequest
 	if req.InstanceID != "" {
 		fields["instance_id"] = req.InstanceID
 	}
-	var out ValidateLicenseResponse
-	status, err := c.doLicense(ctx, "validate_license", "/v1/licenses/validate", fields, req.UseForm || c.cfg.UseFormForLicenses, &out)
+	var wire validateLicenseWire
+	status, err := c.doLicense(ctx, "validate_license", "/v1/licenses/validate", fields, req.UseForm || c.cfg.UseFormForLicenses, &wire, func(status int) bool {
+		if status >= 200 && status < 300 {
+			return wire.Valid != nil
+		}
+		return wire.Valid != nil || (wire.Error != nil && strings.TrimSpace(*wire.Error) != "")
+	})
 	if err != nil {
 		return nil, err
 	}
-	out.StatusCode = status
+	out := ValidateLicenseResponse{
+		LicenseKey: wire.LicenseKey,
+		Instance:   wire.Instance,
+		Meta:       wire.Meta,
+		VariantID:  wire.VariantID,
+		StatusCode: status,
+	}
+	if wire.Valid != nil {
+		out.Valid = *wire.Valid
+	}
+	if wire.Error != nil {
+		out.Error = *wire.Error
+	}
 	return &out, nil
 }
 
@@ -219,16 +278,38 @@ func (c *Client) DeactivateLicense(ctx context.Context, req DeactivateLicenseReq
 		"license_key": req.LicenseKey,
 		"instance_id": req.InstanceID,
 	}
-	var out DeactivateLicenseResponse
-	status, err := c.doLicense(ctx, "deactivate_license", "/v1/licenses/deactivate", fields, req.UseForm || c.cfg.UseFormForLicenses, &out)
+	var wire deactivateLicenseWire
+	status, err := c.doLicense(ctx, "deactivate_license", "/v1/licenses/deactivate", fields, req.UseForm || c.cfg.UseFormForLicenses, &wire, func(status int) bool {
+		if status >= 200 && status < 300 {
+			return wire.Deactivated != nil
+		}
+		return wire.Deactivated != nil || (wire.Error != nil && strings.TrimSpace(*wire.Error) != "")
+	})
 	if err != nil {
 		return nil, err
 	}
-	out.StatusCode = status
+	out := DeactivateLicenseResponse{
+		LicenseKey: wire.LicenseKey,
+		Meta:       wire.Meta,
+		StatusCode: status,
+	}
+	if wire.Deactivated != nil {
+		out.Deactivated = *wire.Deactivated
+	}
+	if wire.Error != nil {
+		out.Error = *wire.Error
+	}
 	return &out, nil
 }
 
-func (c *Client) doLicense(ctx context.Context, op, path string, fields map[string]string, useForm bool, out any) (int, error) {
+func (c *Client) doLicense(
+	ctx context.Context,
+	op, path string,
+	fields map[string]string,
+	useForm bool,
+	out any,
+	validEnvelope func(status int) bool,
+) (int, error) {
 	var bodyReader io.Reader
 	var contentType string
 	if useForm {
@@ -268,18 +349,55 @@ func (c *Client) doLicense(ctx context.Context, op, path string, fields map[stri
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	respBytes, err := readBounded(resp.Body, maxLicenseResponseBytes)
 	if err != nil {
-		return 0, &APIError{
+		status := resp.StatusCode
+		if status >= 200 && status < 300 {
+			status = http.StatusBadGateway
+		}
+		apiErr := &APIError{
 			Operation: op,
-			Status:    http.StatusBadGateway,
+			Status:    status,
 			Message:   fmt.Sprintf("lemonsqueezy: %s read body error", op),
 			Err:       err,
 		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			apiErr.RetryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
+		}
+		return resp.StatusCode, apiErr
 	}
 
-	// Transient server / rate-limit / timeout statuses always surface as APIError.
-	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
+	switch {
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		trimmed := bytes.TrimSpace(respBytes)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return resp.StatusCode, fmt.Errorf("lemonsqueezy: decode %s response: expected JSON object", op)
+		}
+		if err := json.Unmarshal(trimmed, out); err != nil {
+			return resp.StatusCode, fmt.Errorf("lemonsqueezy: decode %s response: %w", op, err)
+		}
+		if validEnvelope != nil && !validEnvelope(resp.StatusCode) {
+			return resp.StatusCode, fmt.Errorf("lemonsqueezy: decode %s response: missing expected license result field", op)
+		}
+		return resp.StatusCode, nil
+
+	case resp.StatusCode == http.StatusBadRequest,
+		resp.StatusCode == http.StatusNotFound,
+		resp.StatusCode == http.StatusUnprocessableEntity:
+		// LemonSqueezy's License API returns structured JSON bodies on 400/404/422
+		// (e.g. {"valid":false,"error":"license_key not found."}). Reject unrelated envelopes.
+		trimmed := bytes.TrimSpace(respBytes)
+		if len(trimmed) > 0 && trimmed[0] == '{' && json.Unmarshal(trimmed, out) == nil &&
+			(validEnvelope == nil || validEnvelope(resp.StatusCode)) {
+			return resp.StatusCode, nil
+		}
+		return resp.StatusCode, &APIError{
+			Operation: op,
+			Status:    resp.StatusCode,
+			Message:   fmt.Sprintf("lemonsqueezy: %s failed with HTTP %d", op, resp.StatusCode),
+		}
+
+	default:
 		apiErr := &APIError{
 			Operation: op,
 			Status:    resp.StatusCode,
@@ -290,18 +408,4 @@ func (c *Client) doLicense(ctx context.Context, op, path string, fields map[stri
 		}
 		return resp.StatusCode, apiErr
 	}
-
-	// LemonSqueezy's License API returns structured JSON bodies even on 400/404/422
-	// (e.g. {"valid":false,"error":"license_key not found."}).
-	if err := json.Unmarshal(respBytes, out); err != nil {
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return resp.StatusCode, &APIError{
-				Operation: op,
-				Status:    resp.StatusCode,
-				Message:   fmt.Sprintf("lemonsqueezy: %s failed with HTTP %d", op, resp.StatusCode),
-			}
-		}
-		return resp.StatusCode, fmt.Errorf("lemonsqueezy: decode %s response: %w", op, err)
-	}
-	return resp.StatusCode, nil
 }
